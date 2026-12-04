@@ -34,6 +34,7 @@ const HEALTH_MAX_STALENESS_MS = Number(
     process.env.WA_HEALTH_MAX_STALENESS_MS || (LIVENESS_INTERVAL_MS + LIVENESS_TIMEOUT_MS + 30000)
 );
 const REPORT_GROUP_NAME = (process.env.REPORT_GROUP_NAME || 'LAPORAN HARIAN BOT').trim();
+const READY_STOK_GROUP_KEYWORD = (process.env.READY_STOK_GROUP_KEYWORD || 'po ready stok teknos').trim().toLowerCase();
 const REKAP_LOG_FILE = process.env.REKAP_LOG_FILE || './rekap_harian.ndjson';
 const REPORT_STATE_FILE = process.env.REPORT_STATE_FILE || './report_state.json';
 const REPORT_SCHEDULER_INTERVAL_MS = Number(process.env.REPORT_SCHEDULER_INTERVAL_MS || 30000);
@@ -471,6 +472,21 @@ function columnNumberToLetter(columnNumber) {
 
 function normalizeCellValue(value) {
     return String(value || '').trim().toUpperCase();
+}
+
+function parseReadyStokLine(rawLine) {
+    const clean = String(rawLine || '').trim().replace(/[*_~`]/g, '');
+    if (!clean) return null;
+
+    const match = clean.match(/^([A-Za-z0-9]{4,20})\s+([a-zA-Z\/]+(?:\s+[a-zA-Z\/]+)*)\s+(CK|PAC)$/i);
+    if (!match) return null;
+
+    const [, orderNumber, petugas, progress] = match;
+    return {
+        orderNumber: orderNumber.toUpperCase(),
+        petugas: petugas.replace(/\s+/g, ' ').trim(),
+        progress: progress.toUpperCase()
+    };
 }
 
 function getJakartaDateParts(now = new Date()) {
@@ -1111,8 +1127,8 @@ async function callWebhook(tag, url, payload) {
             const parsed = await parseWebhookResponse(res);
             clearTimeout(timeoutHandle);
 
-            if (parsed.success) {
-                if (attempt > 1) {
+            if (parsed.success || parsed.data?.duplicate === true) {
+                if (attempt > 1 && parsed.success) {
                     console.log(`[WEBHOOK ${tag}] RECOVERED attempt=${attempt} status=${parsed.status}`);
                 }
                 return parsed;
@@ -1336,6 +1352,90 @@ async function connectToWhatsApp() {
         }
 
         const lines = text.split('\n');
+
+        if (isGroup && groupName.includes(READY_STOK_GROUP_KEYWORD)) {
+            const config = sheetsConfig['APO_READY_STOK'];
+            const mappingReadyStok = {
+                CK: {
+                    tgl: config?.kolom_cheker || 2,
+                    ptg: config?.kolom_petugas_cheker || 3,
+                    emo: '📝'
+                },
+                PAC: {
+                    tgl: config?.kolom_cheker_packing || 4,
+                    ptg: config?.kolom_petugas_cheker_packing || 5,
+                    emo: '📦'
+                }
+            };
+
+            let hasSuccess = false;
+            let warnedMissingWebhook = false;
+            const duplicateMessages = [];
+
+            for (const rawLine of lines) {
+                const parsedLine = parseReadyStokLine(rawLine);
+                if (!parsedLine) continue;
+
+                if (!config?.webhook) {
+                    if (!warnedMissingWebhook) {
+                        warnedMissingWebhook = true;
+                        console.warn('[READY STOK] Webhook APO_READY_STOK belum diisi di sheets-config.json');
+                        await reply('⚠️ Webhook APO_READY_STOK belum dikonfigurasi di sheets-config.json.');
+                    }
+                    continue;
+                }
+
+                const target = mappingReadyStok[parsedLine.progress];
+                if (!target) continue;
+
+                try {
+                    const payload = {
+                        action: 'ready_stok',
+                        kode: parsedLine.orderNumber,
+                        sheet: config.sheet || 'APO Ready Stok',
+                        timestamp: getTimestamp(),
+                        progress: parsedLine.progress,
+                        kolom: target.tgl,
+                        kolom_petugas: target.ptg,
+                        petugas: parsedLine.petugas,
+                        dataStartRow: config.data_start_row || 3
+                    };
+                    const result = await callDataSink('READY_STOK', config, payload);
+                    if (result.success) {
+                        hasSuccess = true;
+                        recordRekapEvent({
+                            prefix: 'APO_READY_STOK',
+                            number: parsedLine.orderNumber,
+                            kode: parsedLine.orderNumber,
+                            divisi: 'FINISHING',
+                            subDivisi: parsedLine.progress,
+                            petugas: parsedLine.petugas,
+                            groupName,
+                            rawLine,
+                            timestamp: payload.timestamp
+                        });
+                        await safeReact(sock, from, msg.key, target.emo);
+                    } else if (result.data?.duplicate) {
+                        duplicateMessages.push(
+                            result.data.message || `${parsedLine.orderNumber} (${parsedLine.progress}) sudah tercatat sebelumnya.`
+                        );
+                    }
+                } catch (err) {
+                    console.error('Error Datasink Ready Stok:', err.message);
+                }
+            }
+
+            if (duplicateMessages.length > 0) {
+                if (!hasSuccess) {
+                    await safeReact(sock, from, msg.key, '⚠️');
+                }
+                await reply(
+                    `⚠️ Duplikat terdeteksi (data lama tidak ditimpa):\n${duplicateMessages.map((item) => `- ${item}`).join('\n')}`
+                );
+            }
+
+            return;
+        }
 
         if (isGroup && groupName.includes('apo printing')) {
             for (const rawLine of lines) {
@@ -1738,18 +1838,26 @@ async function connectToWhatsApp() {
     });
 }
 
-startHealthServer();
+if (require.main === module) {
+    startHealthServer();
 
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('uncaughtException', (error) => {
-    forceExit(`[FATAL] uncaughtException: ${error.stack || error.message}`);
-});
-process.on('unhandledRejection', (reason) => {
-    const message = reason instanceof Error ? (reason.stack || reason.message) : String(reason);
-    forceExit(`[FATAL] unhandledRejection: ${message}`);
-});
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('uncaughtException', (error) => {
+        forceExit(`[FATAL] uncaughtException: ${error.stack || error.message}`);
+    });
+    process.on('unhandledRejection', (reason) => {
+        const message = reason instanceof Error ? (reason.stack || reason.message) : String(reason);
+        forceExit(`[FATAL] unhandledRejection: ${message}`);
+    });
 
-connectToWhatsApp().catch((error) => {
-    forceExit(`[BOOT] Gagal start socket: ${error.stack || error.message}`);
-});
+    connectToWhatsApp().catch((error) => {
+        forceExit(`[BOOT] Gagal start socket: ${error.stack || error.message}`);
+    });
+}
+
+module.exports = {
+    parseReadyStokLine,
+    parseWebhookResponse,
+    callWebhook
+};
